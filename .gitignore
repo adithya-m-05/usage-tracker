@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+env/
+
+# Local usage database & runtime logs (never commit personal browsing history)
+data/*
+!data/.gitkeep
+*.db
+*.db-shm
+*.db-wal
+*.log
+
+# Machine-specific Windows shortcuts (contain absolute local paths)
+*.lnk
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

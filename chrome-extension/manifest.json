@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Local Screen Time Tracker",
+  "version": "1.0.0",
+  "description": "Privacy-first local domain tracker for the Windows Screen Time dashboard. Stores only hostnames on localhost.",
+  "permissions": [
+    "tabs",
+    "idle",
+    "alarms",
+    "storage"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:8765/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Local Screen Time Tracker"
+  }
+}
