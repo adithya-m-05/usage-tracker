@@ -47,6 +47,7 @@ class HeartbeatPayload(BaseModel):
     timestamp: float | None = None
     is_incognito: bool = False
     active: bool = True
+    is_media_active: bool = False
 
 
 class AssignCategoryPayload(BaseModel):
@@ -190,6 +191,7 @@ def api_browser_heartbeat(payload: HeartbeatPayload) -> dict[str, Any]:
             timestamp=payload.timestamp,
             is_incognito=payload.is_incognito,
             active=payload.active,
+            is_media_active=payload.is_media_active,
         )
 
 

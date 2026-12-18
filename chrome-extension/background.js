@@ -31,6 +31,7 @@ async function notifyInactive(reason = "inactive") {
         timestamp: Date.now() / 1000,
         is_incognito: false,
         active: false,
+        is_media_active: false,
       }),
     });
     await setStatus({ lastReason: reason });
@@ -134,14 +135,6 @@ async function sendHeartbeat(reason = "interval") {
     return;
   }
 
-  const idleState = await new Promise((resolve) => {
-    chrome.idle.queryState(IDLE_THRESHOLD_SEC, (state) => resolve(state));
-  });
-  if (idleState !== "active") {
-    await notifyInactive(`idle-${idleState}`);
-    return;
-  }
-
   let activeTabs;
   try {
     activeTabs = await chrome.tabs.query({
@@ -160,6 +153,17 @@ async function sendHeartbeat(reason = "interval") {
     return;
   }
 
+  // Keep tracking while watching fullscreen video or when the active tab is playing audio.
+  const isMediaActive = Boolean(tab.audible) || focusedWindow.state === "fullscreen";
+
+  const idleState = await new Promise((resolve) => {
+    chrome.idle.queryState(IDLE_THRESHOLD_SEC, (state) => resolve(state));
+  });
+  if (idleState !== "active" && !isMediaActive) {
+    await notifyInactive(`idle-${idleState}`);
+    return;
+  }
+
   const payload = {
     domain: info.domain,
     page_title: info.page_title,
@@ -167,6 +171,7 @@ async function sendHeartbeat(reason = "interval") {
     timestamp: Date.now() / 1000,
     is_incognito: info.is_incognito,
     active: true,
+    is_media_active: isMediaActive,
   };
 
   try {
@@ -219,6 +224,7 @@ chrome.runtime.onStartup.addListener(() => {
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === ALARM_NAME) {
+    ensureTimers();
     sendHeartbeat("alarm");
   }
 });
@@ -228,7 +234,7 @@ chrome.tabs.onActivated.addListener(() => {
 });
 
 chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
-  if (tab.active && (changeInfo.status === "complete" || changeInfo.url)) {
+  if (tab.active && (changeInfo.status === "complete" || changeInfo.url || changeInfo.audible !== undefined)) {
     sendHeartbeat("tab-updated");
   }
 });
@@ -245,7 +251,8 @@ chrome.idle.onStateChanged.addListener((state) => {
   if (state === "active") {
     sendHeartbeat("idle-active");
   } else {
-    notifyInactive(`idle-${state}`);
+    // Re-check tab media/fullscreen state before marking inactive.
+    sendHeartbeat(`idle-${state}`);
   }
 });
 

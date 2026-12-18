@@ -253,10 +253,17 @@ class TrackerDaemon:
     def _extend_or_start(self, conn, app_name: str, display_name: str, title: str, now: float) -> None:
         if self.active_session_id is not None and self.active_app_name == app_name:
             dur = max(0.0, now - self.active_start_ts)
-            conn.execute(
-                "UPDATE app_sessions SET end_ts = ?, duration_sec = ?, window_title = ? WHERE id = ?",
-                (now, dur, title, self.active_session_id),
-            )
+            if title:
+                conn.execute(
+                    "UPDATE app_sessions SET end_ts = ?, duration_sec = ?, window_title = ? WHERE id = ?",
+                    (now, dur, title, self.active_session_id),
+                )
+            else:
+                # Preserve previous title if OS briefly returns an empty title (e.g. fullscreen transition).
+                conn.execute(
+                    "UPDATE app_sessions SET end_ts = ?, duration_sec = ? WHERE id = ?",
+                    (now, dur, self.active_session_id),
+                )
             return
 
         if self.active_session_id is not None:
@@ -291,24 +298,33 @@ class TrackerDaemon:
                 self.last_tick_ts = now
                 return
 
-            idle_sec = get_idle_seconds()
-            if idle_sec > IDLE_THRESHOLD_SEC:
-                if self.active_session_id is not None:
-                    last_active_ts = max(self.active_start_ts, now - idle_sec)
-                    log.info("Idle for %.0fs; closing active session.", idle_sec)
-                    self._close_active(conn, last_active_ts)
-                conn.commit()
-                self.last_tick_ts = now
-                return
-
             fg = get_foreground_app()
             if fg is None:
                 # Close at last_tick_ts so minimized/hidden time isn't padded with an extra poll interval.
                 self._close_active(conn, min(now, self.last_tick_ts))
-            else:
-                app_name, display_name, title = fg
-                db.set_state(conn, "last_app", display_name)
-                self._extend_or_start(conn, app_name, display_name, title, now)
+                conn.commit()
+                self.last_tick_ts = now
+                return
+
+            idle_sec = get_idle_seconds()
+            if idle_sec > IDLE_THRESHOLD_SEC:
+                media_active = False
+                if db.is_chrome_app(fg[0]):
+                    ext_media = db.get_state(conn, "extension_media_active", "0") == "1"
+                    ext_hb = float(db.get_state(conn, "extension_heartbeat_ts", "0") or 0)
+                    media_active = ext_media and (now - ext_hb) <= 65.0
+                if not media_active:
+                    if self.active_session_id is not None:
+                        last_active_ts = max(self.active_start_ts, now - idle_sec)
+                        log.info("Idle for %.0fs; closing active session.", idle_sec)
+                        self._close_active(conn, last_active_ts)
+                    conn.commit()
+                    self.last_tick_ts = now
+                    return
+
+            app_name, display_name, title = fg
+            db.set_state(conn, "last_app", display_name)
+            self._extend_or_start(conn, app_name, display_name, title, now)
 
             conn.commit()
             self.last_tick_ts = now

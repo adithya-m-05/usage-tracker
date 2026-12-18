@@ -730,18 +730,23 @@ def record_browser_heartbeat(
     timestamp: float | None = None,
     is_incognito: bool = False,
     active: bool = True,
-    merge_gap_sec: float = 15.0,
+    is_media_active: bool = False,
+    merge_gap_sec: float = 45.0,
 ) -> dict[str, Any]:
     now = float(timestamp if timestamp is not None else time.time())
     set_state(conn, "extension_heartbeat_ts", f"{now:.3f}")
 
     if get_state(conn, "paused", "0") == "1" or not active:
         set_state(conn, "web_session_broken", "1")
+        set_state(conn, "extension_media_active", "0")
         return {"status": "ignored", "paused": get_state(conn, "paused", "0") == "1", "active": active}
 
     if not is_incognito and is_self_web_entry(domain, url_origin, page_title):
         set_state(conn, "web_session_broken", "1")
+        set_state(conn, "extension_media_active", "0")
         return {"status": "ignored_self"}
+
+    set_state(conn, "extension_media_active", "1" if is_media_active else "0")
 
     raw_domain = (domain or "").strip()
     if raw_domain.lower() in {"browser internal", "newtab", ""}:
