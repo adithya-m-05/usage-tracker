@@ -2,6 +2,7 @@ const API_BASE = "http://127.0.0.1:8765";
 const HEARTBEAT_ENDPOINT = `${API_BASE}/api/browser-heartbeat`;
 const HEARTBEAT_MS = 5000;
 const IDLE_THRESHOLD_SEC = 180;
+const EVENT_DEBOUNCE_MS = 120;
 const ALARM_NAME = "stt-heartbeat";
 
 const INTERNAL_PREFIXES = [
@@ -15,28 +16,39 @@ const INTERNAL_PREFIXES = [
 ];
 
 let heartbeatTimer = null;
+let debounceTimer = null;
+let heartbeatQueue = Promise.resolve();
 let lastWasActive = false;
 
-async function notifyInactive(reason = "inactive") {
-  if (!lastWasActive) return;
-  lastWasActive = false;
+async function getLastWasActive() {
+  if (lastWasActive) return true;
   try {
-    await fetch(HEARTBEAT_ENDPOINT, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        domain: "",
-        page_title: "",
-        url_origin: "",
-        timestamp: Date.now() / 1000,
-        is_incognito: false,
-        active: false,
-        is_media_active: false,
-      }),
-    });
-    await setStatus({ lastReason: reason });
+    if (chrome.storage && chrome.storage.session) {
+      const data = await chrome.storage.session.get({ lastWasActive: false });
+      lastWasActive = Boolean(data.lastWasActive);
+    }
   } catch {
-    // Server offline; nothing to close.
+    // Fallback to in-memory flag if session storage is unavailable.
+  }
+  return lastWasActive;
+}
+
+async function setLastWasActive(val) {
+  lastWasActive = Boolean(val);
+  try {
+    if (chrome.storage && chrome.storage.session) {
+      await chrome.storage.session.set({ lastWasActive });
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+async function setStatus(patch) {
+  try {
+    await chrome.storage.local.set(patch);
+  } catch {
+    // Ignore transient storage errors.
   }
 }
 
@@ -53,6 +65,10 @@ function normalizeTab(tab) {
 
   const rawUrl = tab.url || tab.pendingUrl || "";
   if (!rawUrl) {
+    // Skip blank loading flashes instead of logging fake Browser Internal rows.
+    if (tab.status === "loading") {
+      return { skip: true };
+    }
     return {
       domain: "Browser Internal",
       page_title: "Browser Internal",
@@ -109,58 +125,89 @@ async function getPaused() {
   return Boolean(data.paused);
 }
 
-async function setStatus(patch) {
-  await chrome.storage.local.set(patch);
+async function getActiveForegroundTab() {
+  // Inspect only normal/popup browser windows (excludes DevTools windows).
+  const windows = await chrome.windows.getAll({
+    populate: true,
+    windowTypes: ["normal", "popup"],
+  });
+  const focused = windows.find((w) => w.focused && w.state !== "minimized");
+  if (!focused) {
+    const anyMinimized = windows.some((w) => w.focused && w.state === "minimized");
+    return { win: null, tab: null, reason: anyMinimized ? "minimized" : "unfocused" };
+  }
+  const activeTab = (focused.tabs || []).find((t) => t.active) || null;
+  return { win: focused, tab: activeTab, reason: activeTab ? "ok" : "no-tab" };
 }
 
-async function sendHeartbeat(reason = "interval") {
+async function postHeartbeat(payload) {
+  const res = await fetch(HEARTBEAT_ENDPOINT, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+}
+
+async function doNotifyInactive(reason = "inactive") {
+  const wasActive = await getLastWasActive();
+  if (!wasActive) return;
+  await setLastWasActive(false);
+  try {
+    await postHeartbeat({
+      domain: "",
+      page_title: "",
+      url_origin: "",
+      timestamp: Date.now() / 1000,
+      is_incognito: false,
+      active: false,
+      is_media_active: false,
+    });
+    await setStatus({ lastReason: reason });
+  } catch {
+    // Server offline; nothing to close.
+  }
+}
+
+async function doSendHeartbeat(reason = "interval") {
   const paused = await getPaused();
   if (paused) {
-    await notifyInactive("paused");
+    await doNotifyInactive("paused");
     return;
   }
 
-  let focusedWindow;
+  let fg;
   try {
-    focusedWindow = await chrome.windows.getLastFocused({ populate: false });
+    fg = await getActiveForegroundTab();
   } catch {
-    await notifyInactive("no-window");
+    await doNotifyInactive("no-window");
     return;
   }
 
-  if (!focusedWindow || !focusedWindow.focused || focusedWindow.state === "minimized") {
-    await notifyInactive(
-      focusedWindow && focusedWindow.state === "minimized" ? "minimized" : "unfocused"
-    );
+  if (!fg.win || !fg.tab) {
+    await doNotifyInactive(fg.reason);
     return;
   }
 
-  let activeTabs;
-  try {
-    activeTabs = await chrome.tabs.query({
-      active: true,
-      windowId: focusedWindow.id,
-    });
-  } catch {
-    await notifyInactive("no-tab");
+  const info = normalizeTab(fg.tab);
+  if (!info || info.skip) {
+    return;
+  }
+  if (info.ignored) {
+    await doNotifyInactive("self-dashboard");
     return;
   }
 
-  const tab = activeTabs && activeTabs[0];
-  const info = normalizeTab(tab);
-  if (!info || info.ignored) {
-    await notifyInactive(info && info.ignored ? "self-dashboard" : "no-tab-info");
-    return;
-  }
-
-  // Keep tracking while watching fullscreen video or when the active tab is playing audio.
-  const isMediaActive = Boolean(tab.audible) || focusedWindow.state === "fullscreen";
+  // Only the single currently viewed tab's audio/fullscreen state counts.
+  const isMediaActive = Boolean(fg.tab.audible) || fg.win.state === "fullscreen";
 
   const idleState = await new Promise((resolve) => {
     chrome.idle.queryState(IDLE_THRESHOLD_SEC, (state) => resolve(state));
   });
   if (idleState !== "active" && !isMediaActive) {
-    await notifyInactive(`idle-${idleState}`);
+    await doNotifyInactive(`idle-${idleState}`);
     return;
   }
 
@@ -175,15 +222,8 @@ async function sendHeartbeat(reason = "interval") {
   };
 
   try {
-    const res = await fetch(HEARTBEAT_ENDPOINT, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status}`);
-    }
-    lastWasActive = true;
+    await postHeartbeat(payload);
+    await setLastWasActive(true);
     await setStatus({
       connected: true,
       lastHeartbeatTs: Date.now(),
@@ -199,10 +239,25 @@ async function sendHeartbeat(reason = "interval") {
   }
 }
 
+// Serialize all heartbeats so concurrent tab/window events cannot race or arrive out of order.
+function enqueueHeartbeat(reason, inactiveOnly = false) {
+  heartbeatQueue = heartbeatQueue
+    .then(() => (inactiveOnly ? doNotifyInactive(reason) : doSendHeartbeat(reason)))
+    .catch(() => {});
+  return heartbeatQueue;
+}
+
+function scheduleHeartbeat(reason) {
+  clearTimeout(debounceTimer);
+  debounceTimer = setTimeout(() => {
+    enqueueHeartbeat(reason);
+  }, EVENT_DEBOUNCE_MS);
+}
+
 function ensureTimers() {
   if (!heartbeatTimer) {
     heartbeatTimer = setInterval(() => {
-      sendHeartbeat("interval");
+      enqueueHeartbeat("interval");
     }, HEARTBEAT_MS);
   }
   chrome.alarms.get(ALARM_NAME, (existing) => {
@@ -214,54 +269,61 @@ function ensureTimers() {
 
 chrome.runtime.onInstalled.addListener(() => {
   ensureTimers();
-  sendHeartbeat("installed");
+  enqueueHeartbeat("installed");
 });
 
 chrome.runtime.onStartup.addListener(() => {
   ensureTimers();
-  sendHeartbeat("startup");
+  enqueueHeartbeat("startup");
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === ALARM_NAME) {
     ensureTimers();
-    sendHeartbeat("alarm");
+    enqueueHeartbeat("alarm");
   }
 });
 
 chrome.tabs.onActivated.addListener(() => {
-  sendHeartbeat("tab-activated");
+  scheduleHeartbeat("tab-activated");
 });
 
 chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
-  if (tab.active && (changeInfo.status === "complete" || changeInfo.url || changeInfo.audible !== undefined)) {
-    sendHeartbeat("tab-updated");
+  if (!tab.active) return;
+  if (
+    changeInfo.status === "complete" ||
+    changeInfo.url ||
+    changeInfo.audible !== undefined
+  ) {
+    scheduleHeartbeat("tab-updated");
   }
 });
 
 chrome.windows.onFocusChanged.addListener((windowId) => {
   if (windowId === chrome.windows.WINDOW_ID_NONE) {
-    notifyInactive("window-blur");
+    clearTimeout(debounceTimer);
+    enqueueHeartbeat("window-blur", true);
   } else {
-    sendHeartbeat("window-focus");
+    scheduleHeartbeat("window-focus");
   }
 });
 
 chrome.idle.onStateChanged.addListener((state) => {
   if (state === "active") {
-    sendHeartbeat("idle-active");
+    enqueueHeartbeat("idle-active");
   } else {
-    // Re-check tab media/fullscreen state before marking inactive.
-    sendHeartbeat(`idle-${state}`);
+    // Re-check active tab media/fullscreen state before marking inactive.
+    enqueueHeartbeat(`idle-${state}`);
   }
 });
 
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === "local" && changes.paused) {
     if (changes.paused.newValue === false) {
-      sendHeartbeat("resumed");
+      enqueueHeartbeat("resumed");
     } else {
-      notifyInactive("paused");
+      clearTimeout(debounceTimer);
+      enqueueHeartbeat("paused", true);
     }
   }
 });

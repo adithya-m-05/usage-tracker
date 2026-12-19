@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import os
 import sqlite3
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -74,6 +75,8 @@ PRODUCTIVE_CATEGORIES = {"Deep Work"}
 DISTRACTING_CATEGORIES = {"Entertainment"}
 SELF_ORIGINS = {"http://127.0.0.1:8765", "http://localhost:8765"}
 SELF_HOSTS = {"127.0.0.1", "localhost"}
+SELF_APP_TITLE_PREFIX = "screen time — local usage tracker"
+_HEARTBEAT_LOCK = threading.Lock()
 
 
 def is_self_web_entry(domain: str, url_origin: str = "", page_title: str = "") -> bool:
@@ -85,6 +88,13 @@ def is_self_web_entry(domain: str, url_origin: str = "", page_title: str = "") -
     if dom in SELF_HOSTS and "screen time" in (page_title or "").lower():
         return True
     return False
+
+
+def is_self_app_entry(app_name: str, window_title: str = "") -> bool:
+    """Return True if an app row is the standalone Screen Time dashboard window."""
+    if not is_chrome_app(app_name):
+        return False
+    return (window_title or "").strip().lower().startswith(SELF_APP_TITLE_PREFIX)
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS app_sessions (
@@ -306,6 +316,8 @@ def _fetch_clipped_sessions(
 
     apps = []
     for r in app_rows:
+        if is_self_app_entry(r["app_name"], r["window_title"]):
+            continue
         s = max(r["start_ts"], start_ts)
         e = min(r["end_ts"], end_ts)
         if e > s:
@@ -733,67 +745,91 @@ def record_browser_heartbeat(
     is_media_active: bool = False,
     merge_gap_sec: float = 45.0,
 ) -> dict[str, Any]:
-    now = float(timestamp if timestamp is not None else time.time())
-    set_state(conn, "extension_heartbeat_ts", f"{now:.3f}")
+    with _HEARTBEAT_LOCK:
+        now = float(timestamp if timestamp is not None else time.time())
+        set_state(conn, "extension_heartbeat_ts", f"{now:.3f}")
 
-    if get_state(conn, "paused", "0") == "1" or not active:
-        set_state(conn, "web_session_broken", "1")
-        set_state(conn, "extension_media_active", "0")
-        return {"status": "ignored", "paused": get_state(conn, "paused", "0") == "1", "active": active}
+        if get_state(conn, "paused", "0") == "1" or not active:
+            set_state(conn, "web_session_broken", "1")
+            set_state(conn, "extension_media_active", "0")
+            set_state(conn, "extension_last_media_ts", "0")
+            conn.commit()
+            return {"status": "ignored", "paused": get_state(conn, "paused", "0") == "1", "active": active}
 
-    if not is_incognito and is_self_web_entry(domain, url_origin, page_title):
-        set_state(conn, "web_session_broken", "1")
-        set_state(conn, "extension_media_active", "0")
-        return {"status": "ignored_self"}
+        if not is_incognito and is_self_web_entry(domain, url_origin, page_title):
+            set_state(conn, "web_session_broken", "1")
+            set_state(conn, "extension_media_active", "0")
+            set_state(conn, "extension_last_media_ts", "0")
+            conn.commit()
+            return {"status": "ignored_self"}
 
-    set_state(conn, "extension_media_active", "1" if is_media_active else "0")
+        set_state(conn, "extension_media_active", "1" if is_media_active else "0")
+        if is_media_active:
+            set_state(conn, "extension_last_media_ts", f"{now:.3f}")
 
-    raw_domain = (domain or "").strip()
-    if raw_domain.lower() in {"browser internal", "newtab", ""}:
-        clean_domain = "Browser Internal"
-    else:
-        clean_domain = raw_domain.lower()
-        if clean_domain.startswith("www."):
-            clean_domain = clean_domain[4:]
+        raw_domain = (domain or "").strip()
+        if raw_domain.lower() in {"browser internal", "newtab", ""}:
+            clean_domain = "Browser Internal"
+        else:
+            clean_domain = raw_domain.lower()
+            if clean_domain.startswith("www."):
+                clean_domain = clean_domain[4:]
 
-    if is_incognito:
-        clean_domain = "Incognito"
-        clean_title = "Incognito"
-        clean_origin = ""
-        inc_flag = 1
-    else:
-        clean_title = (page_title or "")[:200]
-        clean_origin = (url_origin or "")[:120]
-        inc_flag = 0
+        if is_incognito:
+            clean_domain = "Incognito"
+            clean_title = "Incognito"
+            clean_origin = ""
+            inc_flag = 1
+        else:
+            clean_title = (page_title or "")[:200]
+            clean_origin = (url_origin or "")[:120]
+            inc_flag = 0
 
-    set_state(conn, "last_domain", clean_domain)
-    broken = get_state(conn, "web_session_broken", "0") == "1"
+        set_state(conn, "last_domain", clean_domain)
+        broken = get_state(conn, "web_session_broken", "0") == "1"
 
-    # Extend previous web session only if not interrupted by minimize/blur/pause and within gap.
-    last = conn.execute(
-        "SELECT id, domain, page_title, start_ts, end_ts, is_incognito "
-        "FROM web_sessions ORDER BY end_ts DESC LIMIT 1"
-    ).fetchone()
+        last = conn.execute(
+            "SELECT id, domain, page_title, start_ts, end_ts, is_incognito "
+            "FROM web_sessions ORDER BY end_ts DESC, id DESC LIMIT 1"
+        ).fetchone()
 
-    if (
-        not broken
-        and last
-        and last["domain"] == clean_domain
-        and last["is_incognito"] == inc_flag
-        and 0 <= (now - last["end_ts"]) <= merge_gap_sec
-    ):
-        new_end = max(last["end_ts"], now)
-        new_dur = max(0.0, new_end - last["start_ts"])
-        conn.execute(
-            "UPDATE web_sessions SET end_ts = ?, duration_sec = ?, page_title = ?, url_origin = ? WHERE id = ?",
-            (new_end, new_dur, clean_title or last["page_title"], clean_origin, last["id"]),
+        # Extend previous web session only if not interrupted by minimize/blur/pause and within gap.
+        if (
+            not broken
+            and last
+            and last["domain"] == clean_domain
+            and last["is_incognito"] == inc_flag
+            and -5.0 <= (now - last["end_ts"]) <= merge_gap_sec
+        ):
+            new_start = min(last["start_ts"], now)
+            new_end = max(last["end_ts"], now)
+            new_dur = max(0.0, new_end - new_start)
+            conn.execute(
+                "UPDATE web_sessions SET start_ts = ?, end_ts = ?, duration_sec = ?, page_title = ?, url_origin = ? WHERE id = ?",
+                (new_start, new_end, new_dur, clean_title or last["page_title"], clean_origin, last["id"]),
+            )
+            conn.commit()
+            return {"status": "extended", "session_id": last["id"], "domain": clean_domain, "duration_sec": round(new_dur, 1)}
+
+        # On a direct tab switch (not preceded by minimize/blur), close the prior tab at `now`
+        # so time between its last 5s tick and the tab switch isn't dropped.
+        if (
+            not broken
+            and last
+            and (last["domain"] != clean_domain or last["is_incognito"] != inc_flag)
+            and 0 < (now - last["end_ts"]) <= 8.0
+        ):
+            prev_dur = max(0.0, now - last["start_ts"])
+            conn.execute(
+                "UPDATE web_sessions SET end_ts = ?, duration_sec = ? WHERE id = ?",
+                (now, prev_dur, last["id"]),
+            )
+
+        set_state(conn, "web_session_broken", "0")
+        cur = conn.execute(
+            "INSERT INTO web_sessions (domain, page_title, url_origin, start_ts, end_ts, duration_sec, is_incognito) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (clean_domain, clean_title, clean_origin, now, now + 1.0, 1.0, inc_flag),
         )
-        return {"status": "extended", "session_id": last["id"], "domain": clean_domain, "duration_sec": round(new_dur, 1)}
-
-    set_state(conn, "web_session_broken", "0")
-    cur = conn.execute(
-        "INSERT INTO web_sessions (domain, page_title, url_origin, start_ts, end_ts, duration_sec, is_incognito) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (clean_domain, clean_title, clean_origin, now, now + 1.0, 1.0, inc_flag),
-    )
-    return {"status": "created", "session_id": cur.lastrowid, "domain": clean_domain, "duration_sec": 1.0}
+        conn.commit()
+        return {"status": "created", "session_id": cur.lastrowid, "domain": clean_domain, "duration_sec": 1.0}

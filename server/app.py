@@ -252,6 +252,8 @@ def api_sessions(
                 (start_ts, end_ts, needle, needle, needle, needle, limit),
             ).fetchall()
             for r in rows:
+                if db.is_self_app_entry(r["app_name"], r["window_title"]):
+                    continue
                 items.append(
                     {
                         "source": "app",
@@ -312,6 +314,8 @@ def api_export_csv(
             "FROM app_sessions WHERE end_ts > ? AND start_ts < ? ORDER BY start_ts",
             (start_ts, end_ts),
         ).fetchall():
+            if db.is_self_app_entry(r["app_name"], r["window_title"]):
+                continue
             writer.writerow(
                 [
                     "app",

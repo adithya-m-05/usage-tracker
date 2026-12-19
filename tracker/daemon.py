@@ -51,6 +51,7 @@ APP_DISPLAY_NAMES = {
     "ms-teams.exe": "Microsoft Teams",
     "telegram.exe": "Telegram",
     "whatsapp.exe": "WhatsApp",
+    "whatsapp.root.exe": "WhatsApp",
     "obsidian.exe": "Obsidian",
     "notion.exe": "Notion",
     "figma.exe": "Figma",
@@ -67,7 +68,14 @@ APP_DISPLAY_NAMES = {
     "systemsettings.exe": "Settings",
 }
 
-IGNORED_EXES = {"lockapp.exe", "logonui.exe", "searchhost.exe", "startmenuexperiencehost.exe"}
+IGNORED_EXES = {
+    "lockapp.exe",
+    "logonui.exe",
+    "searchhost.exe",
+    "startmenuexperiencehost.exe",
+    "shellhost.exe",
+    "rainmeter.exe",
+}
 IGNORED_WINDOW_CLASSES = {
     "progman",
     "workerw",
@@ -312,7 +320,11 @@ class TrackerDaemon:
                 if db.is_chrome_app(fg[0]):
                     ext_media = db.get_state(conn, "extension_media_active", "0") == "1"
                     ext_hb = float(db.get_state(conn, "extension_heartbeat_ts", "0") or 0)
-                    media_active = ext_media and (now - ext_hb) <= 65.0
+                    last_media_ts = float(db.get_state(conn, "extension_last_media_ts", "0") or 0)
+                    # Keep a 30s grace window for brief silent pauses during videos or calls.
+                    media_active = (ext_media and (now - ext_hb) <= 65.0) or (
+                        last_media_ts > 0 and (now - last_media_ts) <= 30.0
+                    )
                 if not media_active:
                     if self.active_session_id is not None:
                         last_active_ts = max(self.active_start_ts, now - idle_sec)
